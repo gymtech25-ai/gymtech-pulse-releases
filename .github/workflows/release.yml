@@ -1,0 +1,169 @@
+# Publica el APK firmado de Android de GYMTECH Pulse en un repositorio público de releases ($0 minutos en GitHub Actions).
+# Basado en la arquitectura auditada de doble repositorio (código privado + releases público con SHA-256 y apk-version.json).
+#
+# Secretos requeridos en el repo público gymtech25-ai/gymtech-pulse-releases:
+# - Repo Secret: CODE_READ_TOKEN (Fine-grained PAT de solo lectura sobre gymtech25-ai/gymtech-pulse)
+# - Environment «release»: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD
+
+name: Publicar APK GYMTECH Pulse
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 * * * *'
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CODE_REPO: gymtech25-ai/gymtech-pulse
+
+jobs:
+  check:
+    name: ¿Hay versión nueva?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      sha: ${{ steps.v.outputs.sha }}
+      build: ${{ steps.v.outputs.build }}
+      manifest: ${{ steps.v.outputs.manifest }}
+    steps:
+      - id: v
+        env:
+          CODE_TOKEN: ${{ secrets.CODE_READ_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$CODE_TOKEN" ]; then echo "::error::Falta CODE_READ_TOKEN"; exit 1; fi
+          SHA=$(GH_TOKEN="$CODE_TOKEN" gh api "repos/$CODE_REPO/commits/main" -q .sha)
+          VERSION=$(GH_TOKEN="$CODE_TOKEN" gh api "repos/$CODE_REPO/contents/package.json?ref=$SHA" -q .content | base64 -d | jq -r .version)
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::Versión inválida: $VERSION"; exit 1; fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          ASSETS=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null || true)
+          if grep -qx gymtech-pulse.apk <<< "$ASSETS" && grep -qx gymtech-pulse.apk.sha256 <<< "$ASSETS"; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+          MANIFEST=$(gh api "repos/$GITHUB_REPOSITORY/contents/apk-version.json" -q .content 2>/dev/null | base64 -d 2>/dev/null | jq -r .version 2>/dev/null || true)
+          if [ "$MANIFEST" = "$VERSION" ]; then
+            echo "manifest=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "manifest=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Compilar, firmar y publicar APK
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      SHA: ${{ needs.check.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.CODE_REPO }}
+          ref: ${{ env.SHA }}
+          token: ${{ secrets.CODE_READ_TOKEN }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+
+      - name: Compilar Web Estática y Sincronizar Android
+        run: |
+          npm ci
+          npm run build
+          npm run sync:android
+
+      - name: Compilar y Firmar APK
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+          echo "$KEYSTORE_B64" | base64 -d > "$ANDROID_KEYSTORE_PATH"
+          chmod +x android/gradlew
+          ./android/gradlew -p android :app:assembleRelease --no-daemon --console=plain
+          UNSIGNED_APK=android/app/build/outputs/apk/release/app-release-unsigned.apk
+          SIGNED_APK="$RUNNER_TEMP/gymtech-pulse.apk"
+          if [ -f "android/app/build/outputs/apk/release/app-release.apk" ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk "$SIGNED_APK"
+          else
+            "$ANDROID_HOME/build-tools/35.0.0/zipalign" -v -p 4 "$UNSIGNED_APK" "$RUNNER_TEMP/aligned.apk"
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign \
+              --ks "$ANDROID_KEYSTORE_PATH" \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --key-pass env:ANDROID_KEY_PASSWORD \
+              --out "$SIGNED_APK" "$RUNNER_TEMP/aligned.apk"
+          fi
+          rm -f "$ANDROID_KEYSTORE_PATH"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$SIGNED_APK"
+          for f in assets/public/index.html assets/public/_next/static/; do
+            unzip -l "$SIGNED_APK" | grep -q "$f" || { echo "::error::El APK no incluye $f"; exit 1; }
+          done
+          sha256sum "$SIGNED_APK" | cut -d' ' -f1 > "$RUNNER_TEMP/gymtech-pulse.apk.sha256"
+
+      - name: Crear GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP"
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release delete "v$VERSION" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          fi
+          gh release create "v$VERSION" gymtech-pulse.apk gymtech-pulse.apk.sha256 \
+            --repo "$GITHUB_REPOSITORY" --title "GYMTECH Pulse $VERSION" --latest \
+            --notes "APK oficial de Android de GYMTECH Pulse $VERSION. SHA-256: $(cat gymtech-pulse.apk.sha256)"
+
+  manifest:
+    name: Actualizar apk-version.json
+    needs: [check, build]
+    if: >-
+      always() && needs.check.result == 'success' &&
+      (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.check.outputs.manifest == 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern gymtech-pulse.apk.sha256 --dir "$RUNNER_TEMP" --clobber
+          IFS=. read -r MA MI PA <<< "$VERSION"
+          jq -n --arg v "$VERSION" --argjson c "$((MA * 10000 + MI * 100 + PA))" \
+            --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/gymtech-pulse.apk" \
+            --arg sha "$(cat "$RUNNER_TEMP/gymtech-pulse.apk.sha256")" \
+            '{version: $v, versionCode: $c, apkUrl: $url, sha256: $sha}' > "$RUNNER_TEMP/apk-version.json"
+          CURRENT=$(gh api "repos/$GITHUB_REPOSITORY/contents/apk-version.json" -q .sha 2>/dev/null || true)
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/apk-version.json" \
+            -f message="release: v$VERSION" \
+            -f content="$(base64 -w0 "$RUNNER_TEMP/apk-version.json")" \
+            ${CURRENT:+-f sha="$CURRENT"} -q .commit.sha
